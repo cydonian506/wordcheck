@@ -1277,8 +1277,9 @@ function flush() {
     if (SENDING[item.t]) return;                 // 送っている最中のものは送らない（二重に届くのを防ぐ）
     SENDING[item.t] = 1;
     // to: "w" は通知サーバー（講師アプリ・講師への通知、2026-09-17）、"f" は同じサーバーの不具合の受け口（2026-10-24）。それ以外は Apps Script（Drive の元記録）
-    var req = item.to === "w" || item.to === "f"
-      ? fetch(NOTIFY + (item.to === "f" ? "/fb" : "/rec"), { method: "POST", keepalive: true, body: JSON.stringify(item.body) }).then(function (r) { if (!r.ok) throw new Error("http"); })
+    // "n" は紙の QR の誤答（2026-12-10）。同じサーバーが Notion「単語テスト記録」へ直に書く（Drive・Apps Script を通さない）
+    var req = item.to === "w" || item.to === "f" || item.to === "n"
+      ? fetch(NOTIFY + (item.to === "f" ? "/fb" : item.to === "n" ? "/sheet" : "/rec"), { method: "POST", keepalive: true, body: JSON.stringify(item.body) }).then(function (r) { if (!r.ok) throw new Error("http"); })
       : fetch(API, { method: "POST", mode: "no-cors", keepalive: true, body: JSON.stringify(item.body) });
     req
       .then(function () { store(PENDING, pending().filter(function (x) { return x.t !== item.t; })); })
@@ -1360,7 +1361,12 @@ function startReport(d) {
   $("repSend").onclick = function () {
     var miss = Object.keys(sel).map(Number).sort(function (a, b) { return a - b; });
     if (!confirm((n - miss.length) + " / " + n + " 点（間違い " + miss.length + " 問）で送る？")) return;
-    store(PENDING, pending().concat([{ t: Date.now() + Math.random(), body: { s: SID, miss: miss } }]));
+    // 英検の過去問（種類 x）は今までどおり Apps Script へ。単語の紙は Notion へ（[問番号, 単語帳の番号, 語] で送る）
+    var byNo = {}; d.words.forEach(function (w) { byNo[w[0]] = w; });
+    var item = SID.charAt(6) === "x" ? { body: { s: SID, miss: miss } }
+      : { to: "n", body: { s: SID, miss: miss.map(function (q) { return [q, byNo[q][4] || 0, byNo[q][1]]; }) } };
+    item.t = Date.now() + Math.random();
+    store(PENDING, pending().concat([item]));
     flush(); store("sent:" + SID, 1);
     $("repNote").textContent = "送信完了。修正は押し直して再送";
   };
