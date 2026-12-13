@@ -205,6 +205,13 @@ table.days tr.today td:first-child{font-weight:700}
 #repSend{width:100%;margin:14px 0 6px;background:var(--acc);border-color:var(--acc);color:#fff}
 #repSend:disabled{opacity:.5}
 #repNote{font-size:13px;color:var(--sub);min-height:1.2em}
+/* 宿題の抜き打ち確認（2026-12-13）：送る前に、正解と申告した語から数問を 4 択で */
+#chk{display:none;padding:8px 18px 40px}
+#chkWord{font-size:30px;font-weight:700;margin:18px 0 6px;word-break:break-word}
+#chkBar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:10px 0 16px}
+#chkBar i{display:block;height:100%;width:100%;background:var(--acc)}
+#chkOpts{display:grid;gap:8px}
+#chkOpts button{text-align:left;font-weight:500}
 .result{margin:8px 0 18px}
 .result .big{font-size:40px;font-weight:700;font-variant-numeric:tabular-nums}
 .result .big small{font-size:18px;color:var(--sub);font-weight:600;margin-left:4px}
@@ -305,6 +312,13 @@ button.w.on .t{color:var(--ng)}
  <div id="repNote"></div>
 </div>
 
+<div id="chk">
+ <p class="lead" id="chkLead"></p>
+ <div id="chkWord"></div>
+ <div id="chkBar"><i></i></div>
+ <div id="chkOpts"></div>
+</div>
+
 <script src="left.js"></script>
 <script>
 var API = "https://script.google.com/macros/s/AKfycbwsGa_Uy_OUv4okR-Lms4a0sF0t6gLJrPtoRJc-g5c_Cbr8fRf7_F43nnjzZWrfshJ_0g/exec";   // 2026-09-15 夜（FSRS 対応）にデプロイし直した URL
@@ -344,7 +358,7 @@ function screen(id) {
   document.body.classList.toggle("lock", id === "swipe");
   if (id !== "swipe") window.scrollTo(0, 0);
   if (id !== "fb") LASTSCR = id;
-  ["msg", "hub", "swipe", "review", "settings", "stats", "fb", "report"].forEach(function (k) { $(k).style.display = "none"; });
+  ["msg", "hub", "swipe", "review", "settings", "stats", "fb", "report", "chk"].forEach(function (k) { $(k).style.display = "none"; });
   $(id).style.display = id === "swipe" ? "flex" : "block";
   $("progWrap").style.display = (id === "swipe" || id === "review") ? "block" : "none";
   $("back").style.display = PERIOD && id !== "hub" && id !== "msg" ? "block" : "none";
@@ -1334,8 +1348,56 @@ flush();
 function b64u(s) { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; var b = atob(s), u = new Uint8Array(b.length); for (var j = 0; j < b.length; j++) u[j] = b.charCodeAt(j); return u; }
 // 週テストの誤答を送る。押した No. を端末に残し（開き直しても消えない）、送ると Apps Script の
 // 紙の受け口（sheet_）に { s, miss } で届く。送り直してもよい（取り込みは最後の 1 件を使う）
+// 本人指示（2026-12-13）：宿題の紙（種類 e・k）は
+//   ・その日（朝 3 時〜翌朝 3 時）だけ送れる。前倒し・まとめ送りはできない（Worker も日付を見る）
+//   ・送る前に抜き打ち確認：正解と申告した語から CHK_N 問を 4 択（1 問 CHK_SEC 秒）。外した語は誤答に入れて送る
+// テストの紙（t・u）は授業中にやるので、どちらも掛けない
+var CHK_N = 5, CHK_SEC = 10, HW_DAY_START_H = 3;
+function hwDay() {                                   // いまが宿題の「何日」か（日本時間、朝 3 時区切り）。"yymmdd"
+  return new Date(Date.now() + (9 - HW_DAY_START_H) * 3600000).toISOString().slice(2, 10).replace(/-/g, "");
+}
+function shuffled(a) { a = a.slice(); for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
+// 抜き打ち確認。途中で開き直しても同じ問の続きから（やり直して当たりを引けないように端末に残す）。終わったら done(結果)
+function spotCheck(d, okNos, done) {
+  var key = "chk:" + SID, st = store(key);
+  if (st && st.done) { done(st); return; }
+  if (!st) { st = { qs: shuffled(okNos).slice(0, CHK_N), i: 0, right: 0, fail: [] }; store(key, st); }
+  var byNo = {}; d.words.forEach(function (w) { byNo[w[0]] = w; });
+  var timer = null;
+  function next() {
+    clearInterval(timer);
+    if (st.i >= st.qs.length) { st.done = 1; store(key, st); done(st); return; }
+    var w = byNo[st.qs[st.i]], left = CHK_SEC * 10;
+    var others = shuffled(d.words.filter(function (x) { return x[0] !== w[0] && x[2] && x[2] !== w[2]; })).slice(0, 3);
+    $("chkLead").textContent = "確認 " + (st.i + 1) + " / " + st.qs.length + "　正解にした語の意味を選ぶ（" + CHK_SEC + " 秒）";
+    $("chkWord").textContent = w[1];
+    var box = $("chkOpts"); box.innerHTML = "";
+    function answer(ok) {
+      clearInterval(timer);
+      st.i++; if (ok) st.right++; else st.fail.push(w[0]);
+      store(key, st); next();
+    }
+    shuffled([w].concat(others)).forEach(function (o) {
+      var b = el("button", "pill", o[2]);
+      b.onclick = function () { answer(o[0] === w[0]); };
+      box.appendChild(b);
+    });
+    var bar = $("chkBar").firstChild; bar.style.width = "100%";
+    timer = setInterval(function () {
+      left--; bar.style.width = Math.max(0, left / CHK_SEC * 10) + "%";
+      if (left <= 0) answer(false);
+    }, 100);
+  }
+  screen("chk"); next();
+}
 function startReport(d) {
   var key = "rep:" + SID, sel = {}, n = d.words.length;
+  var HW = SID.charAt(6) === "e" || SID.charAt(6) === "k";
+  if (HW && !store("sent:" + SID)) {
+    var day = SID.slice(7, 13), md = (+day.slice(2, 4)) + "/" + (+day.slice(4, 6));
+    if (day > hwDay()) { show(md + " の宿題。その日になったら送れる（送信は当日だけ）"); return; }
+    if (day < hwDay()) { show(md + " の宿題は受付終了（送信は当日だけ）。書いた紙を講師に見せる"); return; }
+  }
   (store(key) || []).forEach(function (no) { sel[no] = 1; });
   $("title").textContent = d.title;
   var box = $("repList");                              // 見た目は結果画面の単語の一覧と同じ
@@ -1360,15 +1422,27 @@ function startReport(d) {
   });
   $("repSend").onclick = function () {
     var miss = Object.keys(sel).map(Number).sort(function (a, b) { return a - b; });
+    if (HW && SID.slice(7, 13) !== hwDay()) { alert("送信は当日だけ。書いた紙を講師に見せる"); return; }
     if (!confirm((n - miss.length) + " / " + n + " 点（間違い " + miss.length + " 問）で送る？")) return;
-    // 英検の過去問（種類 x）は今までどおり Apps Script へ。単語の紙は Notion へ（[問番号, 単語帳の番号, 語] で送る）
     var byNo = {}; d.words.forEach(function (w) { byNo[w[0]] = w; });
-    var item = SID.charAt(6) === "x" ? { body: { s: SID, miss: miss } }
-      : { to: "n", body: { s: SID, miss: miss.map(function (q) { return [q, byNo[q][4] || 0, byNo[q][1]]; }) } };
-    item.t = Date.now() + Math.random();
-    store(PENDING, pending().concat([item]));
-    flush(); store("sent:" + SID, 1);
-    $("repNote").textContent = "送信完了。修正は押し直して再送";
+    function send(chk) {
+      // 抜き打ちで外した語は誤答に入れる（一覧も赤にする）
+      if (chk) chk.fail.forEach(function (no) { sel[no] = 1; });
+      miss = Object.keys(sel).map(Number).sort(function (a, b) { return a - b; });
+      store(key, miss);
+      // 英検の過去問（種類 x）は今までどおり Apps Script へ。単語の紙は Notion へ（[問番号, 単語帳の番号, 語] で送る）
+      var item = SID.charAt(6) === "x" ? { body: { s: SID, miss: miss } }
+        : { to: "n", body: { s: SID, miss: miss.map(function (q) { return [q, byNo[q][4] || 0, byNo[q][1]]; }) } };
+      if (chk) item.body.chk = [chk.qs.length, chk.right];
+      item.t = Date.now() + Math.random();
+      store(PENDING, pending().concat([item]));
+      flush(); store("sent:" + SID, 1);
+      Array.prototype.forEach.call(box.children, function (b, i) { b.classList.toggle("on", !!sel[d.words[i][0]]); });
+      paint(); screen("report");
+      $("repNote").textContent = "送信完了" + (chk ? "（確認 " + chk.right + " / " + chk.qs.length + (chk.fail.length ? "。外した語は誤答に入れた" : "") + "）" : "") + "。修正は押し直して再送";
+    }
+    var okNos = d.words.map(function (w) { return w[0]; }).filter(function (no) { return !sel[no]; });
+    if (HW && (okNos.length || store("chk:" + SID))) spotCheck(d, okNos, send); else send(null);
   };
   if (store("sent:" + SID)) $("repNote").textContent = "送信済み。修正は押し直して再送";
   paint(); screen("report");
