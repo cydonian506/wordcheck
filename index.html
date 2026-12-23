@@ -1349,7 +1349,8 @@ function b64u(s) { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length 
 // 週テストの誤答を送る。押した No. を端末に残し（開き直しても消えない）、送ると Apps Script の
 // 紙の受け口（sheet_）に { s, miss } で届く。送り直してもよい（取り込みは最後の 1 件を使う）
 // 本人指示（2026-12-13）：宿題の紙（種類 e・k）は
-//   ・その日（朝 3 時〜翌朝 3 時）だけ送れる。前倒し・まとめ送りはできない（Worker も日付を見る）
+//   ・前倒しでは送れない（Worker も日付を見る）。本人指示（2026-12-23）：日付を過ぎても送れる。
+//     その日（朝 3 時〜翌朝 3 時）を過ぎた送信は、Worker が Notion のステータスを「延着」にする
 //   ・送る前に抜き打ち確認：正解と申告した語から CHK_N 問を 4 択（1 問 CHK_SEC 秒）。外した語は誤答に入れて送る
 // テストの紙（t・u）は授業中にやるので、どちらも掛けない
 var CHK_N = 5, CHK_SEC = 10, HW_DAY_START_H = 3;
@@ -1393,10 +1394,11 @@ function spotCheck(d, okNos, done) {
 function startReport(d) {
   var key = "rep:" + SID, sel = {}, n = d.words.length;
   var HW = SID.charAt(6) === "e" || SID.charAt(6) === "k";
+  var DUE = HW || SID.charAt(6) === "d";                // 日付のある宿題（単語 e・k、大問1 d）
+  var LATE = DUE && SID.slice(7, 13) < hwDay();       // 宿題の日を過ぎている（送れるが「延着」で記録される）
   if (HW && !store("sent:" + SID)) {
     var day = SID.slice(7, 13), md = (+day.slice(2, 4)) + "/" + (+day.slice(4, 6));
-    if (day > hwDay()) { show(md + " の宿題。その日になったら送れる（送信は当日だけ）"); return; }
-    if (day < hwDay()) { show(md + " の宿題は受付終了（送信は当日だけ）。書いた紙を講師に見せる"); return; }
+    if (day > hwDay()) { show(md + " の宿題。その日になったら送れる"); return; }
   }
   (store(key) || []).forEach(function (no) { sel[no] = 1; });
   $("title").textContent = d.title;
@@ -1422,8 +1424,9 @@ function startReport(d) {
   });
   $("repSend").onclick = function () {
     var miss = Object.keys(sel).map(Number).sort(function (a, b) { return a - b; });
-    if (HW && SID.slice(7, 13) !== hwDay()) { alert("送信は当日だけ。書いた紙を講師に見せる"); return; }
-    if (!confirm((n - miss.length) + " / " + n + " 点（間違い " + miss.length + " 問）で送る？")) return;
+    if (HW && SID.slice(7, 13) > hwDay()) { alert("その日になったら送れる"); return; }
+    LATE = DUE && SID.slice(7, 13) < hwDay();
+    if (!confirm((n - miss.length) + " / " + n + " 点（間違い " + miss.length + " 問）で送る？" + (LATE ? "\n期限を過ぎているので「延着」で記録される" : ""))) return;
     var byNo = {}; d.words.forEach(function (w) { byNo[w[0]] = w; });
     function send(chk) {
       // 抜き打ちで外した語は誤答に入れる（一覧も赤にする）
@@ -1445,6 +1448,7 @@ function startReport(d) {
     if (HW && (okNos.length || store("chk:" + SID))) spotCheck(d, okNos, send); else send(null);
   };
   if (store("sent:" + SID)) $("repNote").textContent = "送信済み。修正は押し直して再送";
+  else if (LATE) $("repNote").textContent = "期限を過ぎた宿題。送れるが「延着」で記録される";
   paint(); screen("report");
 }
 function loadLocal(id, key) {
