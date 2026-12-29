@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>単語テストを刷る</title>
+<!--
+自主テスト（2026-12-29）。生徒が共通の QR から開き、名字・単語帳・範囲を選んで自分のスマホから刷る。
+- 問題の抽選と Notion「単語テスト記録」への行の作成は通知サーバー（Cloudflare Worker の /self/make）
+- 解答の紙の QR は既存の入力ページ（index.html ?s=<シートID>）。誤答を送ると同じ行が「届いた」になる
+- Mac も AI も通さない。単語帳を足すときだけ Mac の self_export.py を回す
+-->
+<style>
+  :root { --ink: #111; --line: #c8c8c8; --accent: #1f5fbf; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif; color: var(--ink); background: #f4f4f2; }
+  #ui { max-width: 520px; margin: 0 auto; padding: 18px 14px 60px; }
+  h1 { font-size: 20px; margin: 4px 0 14px; }
+  label { display: block; font-size: 13px; color: #555; margin: 10px 0 4px; }
+  select, input, button { font: inherit; font-size: 16px; }
+  select, input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 4px 12px 14px; margin: 12px 0; }
+  .two { display: flex; gap: 8px; }
+  .two > div { flex: 1; min-width: 0; }
+  .head { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-weight: 600; }
+  .del { border: 0; background: none; color: #a33; padding: 6px; }
+  .btn { display: block; width: 100%; padding: 14px; border: 0; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; margin-top: 12px; }
+  .btn.sub { background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+  .btn:disabled { opacity: .5; }
+  #msg { margin: 14px 0; font-size: 14px; color: #a33; min-height: 1.4em; }
+  #done ul { padding-left: 20px; line-height: 1.8; }
+  .note { font-size: 13px; color: #555; line-height: 1.7; }
+  ol.note { padding-left: 20px; }
+  .hide { display: none !important; }
+
+  /* 紙。1 ページ＝1 枚の画像（スマホごとの字・行の差で崩れないよう、絵にしてから刷る。2026-12-29） */
+  #papers { max-width: 520px; margin: 0 auto; padding: 0 14px 40px; }
+  #papers img { display: block; width: 100%; height: auto; background: #fff; border: 1px solid var(--line); margin: 0 0 12px; }
+
+  @page { size: A4 portrait; margin: 12mm; }
+  @media print {
+    body { background: #fff; }
+    #ui { display: none; }
+    #papers { max-width: none; margin: 0; padding: 0; }
+    #papers img { border: 0; margin: 0 auto; width: 100%; max-width: 186mm; page-break-after: always; break-after: page; page-break-inside: avoid; }
+    #papers img:last-child { page-break-after: auto; break-after: auto; }
+  }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>単語テストを刷る</h1>
+  <div id="form" class="hide">
+    <label for="who">名字</label>
+    <select id="who"></select>
+    <div id="items"></div>
+    <button class="btn sub" id="add" type="button">＋ 単語帳を追加</button>
+    <button class="btn" id="make" type="button">テストを作る</button>
+  </div>
+  <div id="done" class="hide">
+    <p><b id="doneName"></b> のテストを作成済み</p>
+    <ul id="doneList"></ul>
+    <button class="btn" id="print" type="button">印刷する</button>
+    <ol class="note">
+      <li>スマホを塾の Wi-Fi に接続</li>
+      <li>「印刷する」→ プリンタは「RICOH IM C3510」、用紙 A4、白黒</li>
+      <li>1 冊につき問題 1 枚＋解答 1 枚が出る（下に見本）</li>
+      <li>解き終えたら解答の紙で答え合わせ → 右上の QR から間違えた問を送信</li>
+    </ol>
+    <button class="btn sub" id="again" type="button">別のテストを作る</button>
+  </div>
+  <div id="msg">読み込み中…</div>
+</div>
+<div id="papers"></div>
+
+<script>
+var NOTIFY = "https://wordcheck-notify.wc30df6df0.workers.dev";
+var REPORT_URL = "https://cydonian506.github.io/wordcheck/?v=25&s=";   // 解答の紙の QR が開く入力ページ
+var KEY = new URLSearchParams(location.hash.slice(1)).get("k") || "";
+var MAX_ITEMS = 6, LAST = "self:last", BOOKS = [];
+var WHY = { key: "この QR は使えない。講師に連絡", limit: "本日の作成数が上限。講師に連絡", notion: "記録先に接続できない。少し待って再試行",
+            student: "名字を選び直す", book: "単語帳のデータなし。講師に連絡", range: "その範囲に語がない。番号を確認", empty: "単語帳を 1 冊以上選ぶ" };
+function $(id) { return document.getElementById(id); }
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function msg(t) { $("msg").textContent = t || ""; }
+function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } }
+function post(path, body) {
+  return fetch(NOTIFY + path, { method: "POST", body: JSON.stringify(body) }).then(function (r) { return r.json(); });
+}
+function today() { var d = new Date(Date.now() + 9 * 3600000); return d.toISOString().slice(0, 10); }
+
+// ------------------------------------------------------------ QR（バイトモード・誤り訂正 M・1〜6 型・マスク 0）
+function qrMatrix(text) {
+  var data = Array.prototype.slice.call(new TextEncoder().encode(text));
+  var SPEC = [null, [16, 10, 1], [28, 16, 1], [44, 26, 1], [32, 18, 2], [43, 24, 2], [27, 16, 4]];   // [1 ブロックのデータ, 訂正, ブロック数]
+  var ver = 0, v;
+  for (v = 1; v <= 6; v++) if (data.length <= SPEC[v][0] * SPEC[v][2] - 2) { ver = v; break; }
+  if (!ver) throw new Error("qr too long");
+  var dlen = SPEC[ver][0], elen = SPEC[ver][1], nblk = SPEC[ver][2], total = dlen * nblk;
+  var bits = [];
+  function put(val, n) { for (var i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); }
+  put(4, 4); put(data.length, 8); data.forEach(function (b) { put(b, 8); });
+  for (var t = 0; t < 4 && bits.length < total * 8; t++) bits.push(0);
+  while (bits.length % 8) bits.push(0);
+  var bytes = [], i, j;
+  for (i = 0; i < bits.length; i += 8) { var x = 0; for (j = 0; j < 8; j++) x = (x << 1) | bits[i + j]; bytes.push(x); }
+  for (i = 0; bytes.length < total; i++) bytes.push(i % 2 ? 0x11 : 0xEC);
+  // GF(256)
+  var EXP = [], LOG = [], g = 1;
+  for (i = 0; i < 255; i++) { EXP[i] = g; LOG[g] = i; g <<= 1; if (g & 256) g ^= 0x11d; }
+  function mul(a, b) { return a && b ? EXP[(LOG[a] + LOG[b]) % 255] : 0; }
+  var gen = [1];
+  for (i = 0; i < elen; i++) { var ng = []; for (j = 0; j <= gen.length; j++) ng[j] = (j < gen.length ? mul(gen[j], EXP[i]) : 0) ^ (j > 0 ? gen[j - 1] : 0); gen = ng; }
+  // gen[j] は x^j の係数（最高次は gen[elen] = 1）
+  function ecc(block) {
+    var rem = []; for (var k = 0; k < elen; k++) rem.push(0);
+    block.forEach(function (b) {
+      var f = b ^ rem.shift(); rem.push(0);
+      for (var k = 0; k < elen; k++) rem[k] ^= mul(gen[elen - 1 - k], f);
+    });
+    return rem;
+  }
+  var blocks = [], eccs = [];
+  for (i = 0; i < nblk; i++) { blocks.push(bytes.slice(i * dlen, (i + 1) * dlen)); eccs.push(ecc(blocks[i])); }
+  var stream = [];
+  for (j = 0; j < dlen; j++) for (i = 0; i < nblk; i++) stream.push(blocks[i][j]);
+  for (j = 0; j < elen; j++) for (i = 0; i < nblk; i++) stream.push(eccs[i][j]);
+  var n = 17 + 4 * ver, m = [], fn = [], r, c;
+  for (r = 0; r < n; r++) { m.push(new Array(n).fill(0)); fn.push(new Array(n).fill(0)); }
+  function set(rr, cc, val) { if (rr < 0 || cc < 0 || rr >= n || cc >= n) return; m[rr][cc] = val ? 1 : 0; fn[rr][cc] = 1; }
+  function finder(r0, c0) {
+    for (var dr = -1; dr <= 7; dr++) for (var dc = -1; dc <= 7; dc++) {
+      var inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+      var on = inside && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+      set(r0 + dr, c0 + dc, on);
+    }
+  }
+  finder(0, 0); finder(0, n - 7); finder(n - 7, 0);
+  for (i = 8; i < n - 8; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  if (ver >= 2) { var a = n - 7; for (r = -2; r <= 2; r++) for (c = -2; c <= 2; c++) set(a + r, a + c, Math.max(Math.abs(r), Math.abs(c)) !== 1); }
+  // 形式情報（誤り訂正 M＝00、マスク 0）
+  var fmt = 0, rem = fmt;
+  for (i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+  var fb = ((fmt << 10) | rem) ^ 0x5412;
+  function bit(k) { return (fb >> k) & 1; }
+  for (i = 0; i <= 5; i++) set(i, 8, bit(i));
+  set(7, 8, bit(6)); set(8, 8, bit(7)); set(8, 7, bit(8));
+  for (i = 9; i < 15; i++) set(8, 14 - i, bit(i));
+  for (i = 0; i < 8; i++) set(8, n - 1 - i, bit(i));
+  for (i = 8; i < 15; i++) set(n - 15 + i, 8, bit(i));
+  set(n - 8, 8, 1);
+  // データを右下からジグザグに置く
+  var sb = [];
+  stream.forEach(function (b) { for (var k = 7; k >= 0; k--) sb.push((b >> k) & 1); });
+  var p = 0, up = true;
+  for (c = n - 1; c >= 1; c -= 2) {
+    if (c === 6) c = 5;
+    for (var s = 0; s < n; s++) {
+      r = up ? n - 1 - s : s;
+      for (var k = 0; k < 2; k++) {
+        var cc = c - k;
+        if (fn[r][cc]) continue;
+        var val = p < sb.length ? sb[p] : 0; p++;
+        m[r][cc] = val ^ ((r + cc) % 2 === 0 ? 1 : 0);
+      }
+    }
+    up = !up;
+  }
+  return m;
+}
+function qrSvg(text) {
+  var m = qrMatrix(text), n = m.length, d = "";
+  for (var r = 0; r < n; r++) for (var c = 0; c < n; c++) if (m[r][c]) d += "M" + (c + 2) + " " + (r + 2) + "h1v1h-1z";
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + (n + 4) + " " + (n + 4) + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="' + d + '"/></svg>';
+}
+
+// ------------------------------------------------------------ 紙（canvas に描いて画像にする）
+// 寸法は mm。紙面は 186×262（A4 の余白 12mm の内側に収まり、スマホ側の余白が多少違っても 1 枚に入る）
+var PW = 186, PH = 262, PX = 9.45;              // PX＝1mm あたりの画素（240dpi）
+var TABLE_Y = 26, TH_H = 5, ROW_MAX = 12, GAP = 3, PT = 0.3528;
+var FONT = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic", sans-serif';
+function setFont(g, pt, bold) { g.font = (bold ? "600 " : "") + (pt * PT * PX) + "px " + FONT; }
+// 幅に収まるよう行に割る。英単語は語の切れ目で、和文は 1 字ずつ。1 語が幅を超えるときは字で割る
+function wrap(g, text, w) {
+  var toks = String(text).match(/[A-Za-z0-9~'’\-\.]+|\s+|[^\sA-Za-z0-9~'’\-\.]/g) || [], lines = [], cur = "";
+  toks.forEach(function (t) {
+    if (g.measureText(cur + t).width <= w || (cur && /^[）」』］\]〕、。，．；・)]$/.test(t))) { cur += t; return; }   // 閉じ括弧・句読点は行頭に送らない
+    if (cur.trim()) lines.push(cur.trim());
+    cur = /^\s+$/.test(t) ? "" : t;
+    while (g.measureText(cur).width > w && cur.length > 1) {
+      var k = cur.length - 1;
+      while (k > 1 && g.measureText(cur.slice(0, k)).width > w) k--;
+      lines.push(cur.slice(0, k)); cur = cur.slice(k);
+    }
+  });
+  if (cur.trim()) lines.push(cur.trim());
+  return lines;
+}
+// 枠（mm）に入る最大の字で書く。入らなければ 0.5pt ずつ小さく（下限 5pt）
+function fitText(g, text, x, y, w, h, pt, center) {
+  if (text == null || text === "") return;
+  var pad = 1, lines, lh;
+  for (;; pt -= 0.5) {
+    setFont(g, pt); lh = pt * PT * 1.18;
+    lines = wrap(g, text, (w - pad * 2) * PX);
+    if (lines.length * lh <= h - 0.4 || pt <= 5) break;
+  }
+  var max = Math.max(1, Math.floor((h - 0.4) / lh));
+  if (lines.length > max) lines = lines.slice(0, max);
+  g.textBaseline = "middle"; g.textAlign = center ? "center" : "left";
+  var top = y + (h - lines.length * lh) / 2;
+  lines.forEach(function (ln, i) { g.fillText(ln, (center ? x + w / 2 : x + pad) * PX, (top + lh * (i + 0.5)) * PX); });
+}
+function drawPage(p, name, day, answer) {
+  var cv = document.createElement("canvas"); cv.width = Math.round(PW * PX); cv.height = Math.round(PH * PX);
+  var g = cv.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, cv.width, cv.height); g.fillStyle = "#000"; g.strokeStyle = "#000";
+  function line(x1, y1, x2, y2, w) { g.lineWidth = Math.max(1, (w || 0.25) * PX); g.beginPath(); g.moveTo(Math.round(x1 * PX), Math.round(y1 * PX)); g.lineTo(Math.round(x2 * PX), Math.round(y2 * PX)); g.stroke(); }
+  function text(t, x, y, pt, bold) { setFont(g, pt, bold); g.textBaseline = "middle"; g.textAlign = "left"; g.fillText(t, x * PX, y * PX); return g.measureText(t).width / PX; }
+  var n = p.qs.length, rows = Math.max(1, Math.ceil(n / 2)), rowH = Math.min(ROW_MAX, (PH - TABLE_Y - TH_H - 0.5) / rows);
+  var md = (+day.slice(5, 7)) + "/" + (+day.slice(8, 10));
+  text(p.b + "　" + p.from + "〜" + p.to + "　自主テスト" + (answer ? "　解答" : ""), 0, 5, 13, true);
+  var x = 0, y = 13.5;
+  x += text("実施日 " + md, x, y, 9) + 6;
+  x += text("氏名 ", x, y, 9); text(name, x + 1, y, 9); line(x, y + 2.4, x + 34, y + 2.4, 0.3); x += 34 + 6;
+  x += text("得点 ", x, y, 9); line(x, y + 2.4, x + 22, y + 2.4, 0.3); x += 22; text(" / " + n, x, y, 9);
+  if (answer) {
+    text("答え合わせ → 間違えた問の□に✓ → 右の QR から送る", 0, 20, 8);
+    var m = qrMatrix(REPORT_URL + p.sid), q = 23, cell = q / (m.length + 4), qx = PW - q;
+    for (var r = 0; r < m.length; r++) for (var c = 0; c < m.length; c++) if (m[r][c])
+      g.fillRect(Math.round((qx + (c + 2) * cell) * PX), Math.round((r + 2) * cell * PX), Math.ceil(cell * PX), Math.ceil(cell * PX));
+  }
+  var halfW = (PW - GAP - 0.4) / 2;             // 右端の罫線が紙面の端で欠けないよう 0.4mm 内側
+  var colsDef = answer ? [["No.", 7], ["単語", 26], ["意味", halfW - 7 - 26 - 5.5 - 8], ["誤", 5.5], ["番号", 8]] : [["No.", 7], ["単語", 31], ["解答", halfW - 7 - 31]];
+  for (var half = 0; half < 2; half++) {
+    var x0 = half * (halfW + GAP), bottom = TABLE_Y + TH_H + rowH * rows;
+    g.fillStyle = "#e8e8e8"; g.fillRect(x0 * PX, TABLE_Y * PX, halfW * PX, TH_H * PX); g.fillStyle = "#000";
+    var cx = x0;
+    colsDef.forEach(function (cd) { line(cx, TABLE_Y, cx, bottom); setFont(g, 7.5, true); g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(cd[0], (cx + cd[1] / 2) * PX, (TABLE_Y + TH_H / 2) * PX); cx += cd[1]; });
+    line(x0 + halfW, TABLE_Y, x0 + halfW, bottom);
+    line(x0, TABLE_Y, x0 + halfW, TABLE_Y); line(x0, TABLE_Y + TH_H, x0 + halfW, TABLE_Y + TH_H);
+    for (var i = 0; i < rows; i++) {
+      var ry = TABLE_Y + TH_H + rowH * i, qq = p.qs[half * rows + i];
+      line(x0, ry + rowH, x0 + halfW, ry + rowH);
+      if (!qq) continue;
+      var c0 = x0;
+      fitText(g, qq[0], c0, ry, 7, rowH, 8, true); c0 += 7;
+      fitText(g, qq[1], c0, ry, colsDef[1][1], rowH, answer ? 9.5 : 10.5); c0 += colsDef[1][1];
+      if (answer) {
+        fitText(g, qq[2], c0, ry, colsDef[2][1], rowH, 8.5); c0 += colsDef[2][1];
+        g.lineWidth = Math.max(1, 0.3 * PX); g.strokeRect((c0 + 1.15) * PX, (ry + rowH / 2 - 1.6) * PX, 3.2 * PX, 3.2 * PX); c0 += 5.5;
+        fitText(g, qq[3], c0, ry, 8, rowH, 6.5, true);
+      }
+    }
+  }
+  return cv;
+}
+var URLS = [];
+function clearPapers() { URLS.forEach(function (u) { URL.revokeObjectURL(u); }); URLS = []; $("papers").textContent = ""; }
+function render(res) {
+  clearPapers();
+  var jobs = [];
+  res.papers.forEach(function (p) { [false, true].forEach(function (ans) {
+    var img = el("img"); img.alt = p.b + (ans ? " 解答" : " 問題"); $("papers").appendChild(img);
+    jobs.push(new Promise(function (ok) {
+      var cv = drawPage(p, res.name, res.day, ans);
+      cv.toBlob(function (bl) { var u = URL.createObjectURL(bl); URLS.push(u); img.onload = ok; img.onerror = ok; img.src = u; cv.width = cv.height = 0; }, "image/png");
+    }));
+  }); });
+  $("doneName").textContent = res.name;
+  var ul = $("doneList"); ul.textContent = "";
+  res.papers.forEach(function (p) { ul.appendChild(el("li", null, p.b + "　" + p.from + "〜" + p.to + "　" + p.qs.length + " 問")); });
+  $("form").classList.add("hide"); $("done").classList.remove("hide"); msg("");
+  $("print").disabled = true;
+  return Promise.all(jobs).then(function () { $("print").disabled = false; });
+}
+
+// ------------------------------------------------------------ 画面
+function addItem() {
+  if ($("items").children.length >= MAX_ITEMS) return;
+  var card = el("div", "card"), head = el("div", "head"), del = el("button", "del", "削除");
+  head.appendChild(el("span", null, "単語帳")); head.appendChild(del); card.appendChild(head);
+  var book = el("select"), c1 = el("select"), c2 = el("select"), from = el("input"), to = el("input"), num = el("select");
+  BOOKS.forEach(function (b) { var o = el("option", null, b.label); o.value = b.id; book.appendChild(o); });
+  [from, to].forEach(function (x) { x.type = "number"; x.inputMode = "numeric"; x.min = 1; });
+  [[50, "50 問"], [25, "25 問"]].forEach(function (x) { var o = el("option", null, x[1]); o.value = x[0]; num.appendChild(o); });
+  function cur() { return BOOKS.filter(function (b) { return b.id === book.value; })[0]; }
+  function fillCh() {
+    var b = cur();
+    [c1, c2].forEach(function (s) { s.textContent = ""; b.ch.forEach(function (c, i) { var o = el("option", null, c[2]); o.value = i; s.appendChild(o); }); });
+    c2.value = c1.value = 0; sync();
+  }
+  function sync() { var b = cur(); if (+c2.value < +c1.value) c2.value = c1.value; from.value = b.ch[+c1.value][0]; to.value = b.ch[+c2.value][1]; }
+  book.onchange = fillCh; c1.onchange = function () { c2.value = c1.value; sync(); }; c2.onchange = sync;
+  del.onclick = function () { card.remove(); if (!$("items").children.length) addItem(); };
+  function row(lab, node) { var d = el("div"); d.appendChild(el("label", null, lab)); d.appendChild(node); return d; }
+  card.appendChild(book);
+  var chs = el("div", "two"); chs.appendChild(row("章（ここから）", c1)); chs.appendChild(row("章（ここまで）", c2)); card.appendChild(chs);
+  var nums = el("div", "two"); nums.appendChild(row("番号 から", from)); nums.appendChild(row("番号 まで", to)); nums.appendChild(row("出題数", num)); card.appendChild(nums);
+  card.read = function () { return { b: book.value, from: +from.value, to: +to.value, n: +num.value }; };
+  $("items").appendChild(card); fillCh();
+}
+function showForm() { $("done").classList.add("hide"); $("form").classList.remove("hide"); msg(""); }
+
+$("add").onclick = addItem;
+$("print").onclick = function () { window.print(); };
+$("again").onclick = function () { store(LAST, null); clearPapers(); showForm(); };
+$("make").onclick = function () {
+  var st = $("who").value;
+  if (!st) { msg("名字を選ぶ"); return; }
+  var items = Array.prototype.map.call($("items").children, function (c) { return c.read(); });
+  var bad = items.filter(function (it) { return !(it.from >= 1 && it.to >= it.from); });
+  if (bad.length) { msg("番号の範囲を確認"); return; }
+  store("self:who", st);
+  $("make").disabled = true; msg("作成中…");
+  post("/self/make", { k: KEY, st: st, items: items }).then(function (res) {
+    $("make").disabled = false;
+    if (!res.ok) { msg(WHY[res.why] || "作成失敗。もう一度"); return; }
+    store(LAST, res); render(res);
+  }).catch(function () { $("make").disabled = false; msg("通信失敗。電波を確認して再試行"); });
+};
+
+post("/self/init", { k: KEY }).then(function (d) {
+  if (!d.ok) { msg(WHY[d.why] || "読み込み失敗"); return; }
+  BOOKS = d.books;
+  var who = $("who"), o = el("option", null, "選ぶ"); o.value = ""; who.appendChild(o);
+  d.students.forEach(function (s) { var x = el("option", null, s.n); x.value = s.id; who.appendChild(x); });
+  var saved = store("self:who"); if (saved) who.value = saved;
+  addItem();
+  var last = store(LAST);
+  if (last && last.day === today() && last.papers) render(last); else showForm();
+}).catch(function () { msg("読み込み失敗。電波を確認して開き直す"); });
+</script>
+</body>
+</html>

@@ -331,7 +331,8 @@ var KEY = new URLSearchParams(location.hash.slice(1)).get("k") || "";
 // 開くたびにそこから今の期間へ進む。前の期間のアドレス（ホーム画面のアイコンなど）でも、最新の置き場を覚えておいて進む
 var POINTER = SID.charAt(6) === "q";
 var PERIOD = SID.charAt(6) === "p" || POINTER;
-var REPORT = SID.charAt(6) === "t" || SID.charAt(6) === "u";   // 週テストの解答用紙の QR：誤答の番号を送るだけ（2026-10-25）
+var SELF = SID.charAt(6) === "s";      // 自主テスト（self.html で生徒が自分で刷った紙）の解答の QR。語の一覧は通知サーバーから（2026-12-29）
+var REPORT = SID.charAt(6) === "t" || SID.charAt(6) === "u" || SELF;   // 週テストの解答用紙の QR：誤答の番号を送るだけ（2026-10-25）
 var FROZEN = true;                      // 2026-12-08 宿題アプリを一旦凍結（本人指示）
 var ME = SID.slice(0, 6);                // 生徒コード（端末に残す FSRS のまとまり）
 // ホーム画面のアイコンは古い期間のアドレスで開く → 端末に残した新しい期間があればそちらを使う
@@ -1462,6 +1463,10 @@ function loadLocal(id, key) {
     })
     .then(function (buf) { return JSON.parse(new TextDecoder().decode(buf)); });
 }
+function loadSelf() {
+  return fetch(NOTIFY + "/self/sheet", { method: "POST", body: JSON.stringify({ s: SID }) })
+    .then(function (r) { return r.json(); }).then(function (d) { if (!d.ok) throw new Error("nf"); return d; });
+}
 function loadApi() { return fetch(API + "?s=" + SID).then(function (r) { return r.json(); }).then(function (d) { if (!d.ok) throw new Error("nf"); return d; }); }
 if (!(POINTER ? /^[0-9a-z]{17}$/ : /^[0-9a-z]{23}$/).test(SID)) {   // 最新の置き場の ID は日付が無いので 17 文字
   show("この QR のデータなし。講師に連絡");
@@ -1471,7 +1476,7 @@ if (!(POINTER ? /^[0-9a-z]{17}$/ : /^[0-9a-z]{23}$/).test(SID)) {   // 最新の
 } else {
   screen("msg");
   (POINTER ? loadLocal(SID, KEY).then(function (x) { SID = x.s; KEY = x.k; }) : Promise.resolve())
-    .then(function () { return KEY ? loadLocal(SID, KEY).catch(function (e) { if (PERIOD) throw e; return loadApi(); }) : loadApi(); })
+    .then(function () { return SELF ? loadSelf() : KEY ? loadLocal(SID, KEY).catch(function (e) { if (PERIOD) throw e; return loadApi(); }) : loadApi(); })
     .then(function (d) {
       if (PERIOD) {
         if (!d.books) { show("旧版の QR。講師から新しい QR を受け取る"); return; }
