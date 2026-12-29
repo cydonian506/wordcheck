@@ -32,6 +32,7 @@
   #done ul { padding-left: 20px; line-height: 1.8; }
   .note { font-size: 13px; color: #555; line-height: 1.7; }
   ol.note { padding-left: 20px; }
+  #inapp { background: #fff4e5; border: 1px solid #e0a040; border-radius: 10px; padding: 12px; margin: 12px 0; font-size: 14px; line-height: 1.7; }
   .hide { display: none !important; }
 
   /* 紙。1 ページ＝1 枚の画像（スマホごとの字・行の差で崩れないよう、絵にしてから刷る。2026-12-29） */
@@ -62,6 +63,7 @@
     <p><b id="doneName"></b> のテストを作成済み</p>
     <ul id="doneList"></ul>
     <button class="btn" id="print" type="button">印刷する</button>
+    <button class="btn sub" id="pdf" type="button">印刷画面が出ないとき（PDF で開く）</button>
     <ol class="note">
       <li>スマホを塾の Wi-Fi に接続</li>
       <li>「印刷する」→ プリンタは「RICOH IM C3510」、用紙 A4、白黒</li>
@@ -70,6 +72,7 @@
     </ol>
     <button class="btn sub" id="again" type="button">別のテストを作る</button>
   </div>
+  <div id="inapp" class="hide">このアプリ内の画面からは印刷できない。<b>Safari か Chrome で開き直す</b>（画面のメニュー →「ブラウザで開く」）。<button class="btn sub" id="copy" type="button">このページのリンクをコピー</button></div>
   <div id="msg">読み込み中…</div>
 </div>
 <div id="papers"></div>
@@ -256,16 +259,44 @@ function drawPage(p, name, day, answer) {
   }
   return cv;
 }
-var URLS = [];
-function clearPapers() { URLS.forEach(function (u) { URL.revokeObjectURL(u); }); URLS = []; $("papers").textContent = ""; }
+var URLS = [], PAGES = [];      // PAGES＝紙 1 枚ごとの JPEG（刷る順）。PDF にもそのまま入れる
+function clearPapers() { URLS.forEach(function (u) { URL.revokeObjectURL(u); }); URLS = []; PAGES = []; $("papers").textContent = ""; }
+// 紙の JPEG を A4 の PDF にまとめる（1 ページ 1 枚、余白 12mm の位置に 186×262mm）
+function buildPdf(pages) {
+  var MM = 72 / 25.4, parts = [], offs = [], len = 0, enc = new TextEncoder();
+  function put(x) { var b = typeof x === "string" ? enc.encode(x) : x; parts.push(b); len += b.length; }
+  function obj(n, body) { offs[n] = len; put(n + " 0 obj\n"); body(); put("\nendobj\n"); }
+  var n = pages.length, kids = [];
+  for (var i = 0; i < n; i++) kids.push((3 + i * 3) + " 0 R");
+  put("%PDF-1.4\n");
+  obj(1, function () { put("<< /Type /Catalog /Pages 2 0 R >>"); });
+  obj(2, function () { put("<< /Type /Pages /Count " + n + " /Kids [" + kids.join(" ") + "] >>"); });
+  pages.forEach(function (pg, k) {
+    var a = 3 + k * 3, cs = "q " + (PW * MM).toFixed(2) + " 0 0 " + (PH * MM).toFixed(2) + " " + (12 * MM).toFixed(2) + " " + ((297 - 12 - PH) * MM).toFixed(2) + " cm /Im0 Do Q";
+    obj(a, function () { put("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 " + (a + 2) + " 0 R >> >> /Contents " + (a + 1) + " 0 R >>"); });
+    obj(a + 1, function () { put("<< /Length " + cs.length + " >>\nstream\n" + cs + "\nendstream"); });
+    obj(a + 2, function () { put("<< /Type /XObject /Subtype /Image /Width " + pg.w + " /Height " + pg.h + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + pg.bytes.length + " >>\nstream\n"); put(pg.bytes); put("\nendstream"); });
+  });
+  var xref = len, total = 3 + n * 3, t = "xref\n0 " + total + "\n0000000000 65535 f \n";
+  for (var j = 1; j < total; j++) t += ("0000000000" + offs[j]).slice(-10) + " 00000 n \n";
+  put(t + "trailer\n<< /Size " + total + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
+  return new Blob(parts, { type: "application/pdf" });
+}
 function render(res) {
   clearPapers();
   var jobs = [];
   res.papers.forEach(function (p) { [false, true].forEach(function (ans) {
     var img = el("img"); img.alt = p.b + (ans ? " 解答" : " 問題"); $("papers").appendChild(img);
+    var slot = PAGES.length; PAGES.push(null);
     jobs.push(new Promise(function (ok) {
-      var cv = drawPage(p, res.name, res.day, ans);
-      cv.toBlob(function (bl) { var u = URL.createObjectURL(bl); URLS.push(u); img.onload = ok; img.onerror = ok; img.src = u; cv.width = cv.height = 0; }, "image/png");
+      var cv = drawPage(p, res.name, res.day, ans), w = cv.width, h = cv.height;
+      setTimeout(ok, 8000);                       // 画像の読み込みが返らない機種でもボタンを止めたままにしない
+      cv.toBlob(function (bl) {
+        cv.width = cv.height = 0;
+        if (!bl) { ok(); return; }
+        var u = URL.createObjectURL(bl); URLS.push(u); img.onload = ok; img.onerror = ok; img.src = u;
+        bl.arrayBuffer().then(function (buf) { PAGES[slot] = { bytes: new Uint8Array(buf), w: w, h: h }; });
+      }, "image/jpeg", 0.92);
     }));
   }); });
   $("doneName").textContent = res.name;
@@ -304,7 +335,30 @@ function addItem() {
 function showForm() { $("done").classList.add("hide"); $("form").classList.remove("hide"); msg(""); }
 
 $("add").onclick = addItem;
-$("print").onclick = function () { window.print(); };
+$("print").onclick = function () {
+  try { window.print(); } catch (e) { msg("この画面からは印刷できない。下の「PDF で開く」を使う"); }
+};
+// 印刷画面が出ない機種・アプリ内ブラウザ用：PDF にして共有（→「プリント」）か、別画面で開く
+$("pdf").onclick = function () {
+  var pages = PAGES.filter(Boolean);
+  if (!pages.length) { msg("紙の準備中。数秒待ってもう一度"); return; }
+  var blob = buildPdf(pages), file = null;
+  try { file = new File([blob], "単語テスト.pdf", { type: "application/pdf" }); } catch (e) {}
+  if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file] }).catch(function () {});
+    msg("共有の一覧から「プリント」を選ぶ"); return;
+  }
+  var u = URL.createObjectURL(blob), a = el("a"); a.href = u; a.target = "_blank"; a.rel = "noopener"; a.download = "単語テスト.pdf";
+  document.body.appendChild(a); a.click(); a.remove();
+  msg("開いた PDF を共有・メニューから印刷する");
+};
+// LINE などアプリ内の画面は印刷を呼べない → 最初に知らせる
+if (/Line\/|FBAN|FBAV|Instagram|MicroMessenger|GSA\/|YJApp|; wv\)/i.test(navigator.userAgent)) $("inapp").classList.remove("hide");
+$("copy").onclick = function () {
+  var done = function () { $("copy").textContent = "コピー済み。Safari か Chrome に貼って開く"; };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(location.href).then(done, function () { prompt("このリンクをコピー", location.href); });
+  else prompt("このリンクをコピー", location.href);
+};
 $("again").onclick = function () { store(LAST, null); clearPapers(); showForm(); };
 $("make").onclick = function () {
   var st = $("who").value;
